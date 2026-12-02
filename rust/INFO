@@ -1,0 +1,1 @@
+$env:AMQP_URL = "amqps://exchange_demo:YOUR_PASSWORD@romach.space:5671/exchange_demo"
