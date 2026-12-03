@@ -1,3 +1,4 @@
+//! Core NATS TLS request/reply test; large Protobuf packets use bounded fragments.
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use exchange_demo::{common, proto::Packet};
 use futures_util::StreamExt;
@@ -8,18 +9,25 @@ use uuid::Uuid;
 const LISP: &str = "demo.nats.lisp";
 const RUST: &str = "demo.nats.rust";
 const CHUNK: usize = 4 * 1024 * 1024;
-const MAX_WIRE: usize = 201 * 1024 * 1024;
+const MAX_WIRE: usize = common::MAX + 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 // Connection and test file settings. No environment variables required.
 const NATS_URL: &str = "tls://romach.space:4222";
 const NATS_USER: &str = "exchange_demo";
 const NATS_PASSWORD: &str = "YOUR_NATS_PASSWORD";
-const NATS_FILE: &str = r"C:\Users\user\Documents\rust\protobuf_exchange\fixtures\videoplayback.mp3";
+
+async fn benchmark_file() -> Result<Packet> {
+    let path = Path::new(common::BENCH_FILE);
+    let file = common::file(path).await?;
+    anyhow::ensure!(file.data.len() as u64 == tokio::fs::metadata(path).await?.len(), "input file size mismatch");
+    println!("[BENCH] FILE: {} | SIZE: {} bytes", path.display(), file.data.len());
+    Ok(file)
+}
 
 async fn connect() -> Result<async_nats::Client> {
     ensure!(NATS_URL.starts_with("tls://"), "TLS required");
-   // ensure!(NATS_PASSWORD != "YOUR_NATS_PASSWORD", "Set NATS_PASSWORD in nats_exchange.rs");
+ //   ensure!(NATS_PASSWORD != "YOUR_NATS_PASSWORD", "Set NATS_PASSWORD in nats_exchange.rs");
     Ok(async_nats::ConnectOptions::with_user_and_password(
         NATS_USER.to_owned(), NATS_PASSWORD.to_owned())
         .require_tls(true)
@@ -61,8 +69,7 @@ async fn exchange(c: &async_nats::Client, p: &Packet) -> Result<Packet> {
             reply.extend_from_slice(&part);
             println!("[NATS] download {} wire bytes", reply.len());
         }
-
-reply
+        reply
     };
     let response = Packet::decode(result.as_slice())?;
     ensure!(response.id == p.id, "correlation mismatch");
@@ -125,17 +132,20 @@ async fn handle(state: &mut Option<Transfer>, id: &str, op: &str, body: &[u8]) -
 #[tokio::test]
 #[ignore = "requires NATS TLS and Lisp nats-server"]
 async fn nats_exchange() -> Result<()> {
-    let c = connect().await?;
-    let text = common::text("Привет из Rust!");
-    let file = common::file(Path::new(NATS_FILE)).await?;
-    let start = Instant::now();
-    // Sequential on purpose: one fragmented transfer per receiver.
-    for p in [&text, &file] {
-        let r = exchange(&c, p).await?;
-        common::verify(p, &r, "nats").await?;
+    let total = Instant::now();
+    for round in 1..=common::BENCH_ROUNDS {
+        let text = common::text("Привет из Rust!");
+        let file = benchmark_file().await?;
+        for p in [text, file] {
+            let start = Instant::now();
+            let c = connect().await?;
+            let r = exchange(&c, &p).await?;
+            common::verify(&p, &r, "nats").await?;
+            c.flush().await?;
+            common::benchmark_report("nats", "rust_to_lisp", round, &p, start.elapsed());
+        }
     }
-    c.flush().await?;
-    println!("[NATS] total {:?}", start.elapsed());
+    println!("[NATS BENCH] total {:?}", total.elapsed());
     Ok(())
 }
 

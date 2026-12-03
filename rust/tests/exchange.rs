@@ -1,30 +1,32 @@
 use exchange_demo::{common, grpc, rabbitmq, websocket, proto::Packet};
 use anyhow::Result;
 use std::{future::Future, path::Path, time::{Duration, Instant}};
+async fn benchmark_file() -> Result<Packet> {
+    let path = Path::new(common::BENCH_FILE);
+    let file = common::file(path).await?;
+    anyhow::ensure!(file.data.len() as u64 == tokio::fs::metadata(path).await?.len(), "input file size mismatch");
+    println!("[BENCH] FILE: {} | SIZE: {} bytes", path.display(), file.data.len());
+    Ok(file)
+}
+
 async fn run<F, Fut>(name: &str, call: F) -> Result<()> where F: Fn(Packet) -> Fut, Fut: Future<Output=Result<Packet>> {
-    let text = common::text("Привет из Rust!");
-    let path = common::env("DEMO_FILE", "../fixtures/rust.bin");
-    let file = common::file(Path::new(&path)).await?;
-    let start = Instant::now();
-    let requests = async {
-        let (a,b) = tokio::try_join!(call(text.clone()), call(file.clone()))?;
-        common::verify(&text, &a, name).await?;
-        common::verify(&file, &b, name).await?;
-        Ok::<(), anyhow::Error>(())
-    };
-    tokio::pin!(requests);
-    let mut ticks = tokio::time::interval(Duration::from_secs(5));
-    loop { tokio::select! {
-        result = &mut requests => { result?; break; },
-        _ = ticks.tick() => println!("[{name}] Rust is working: {} s", start.elapsed().as_secs()),
-    }}
-    assert!(start.elapsed() >= Duration::from_secs(30));
-    println!("[{name}] total: {:?}", start.elapsed());
+    let total = Instant::now();
+    for round in 1..=common::BENCH_ROUNDS {
+        let file = benchmark_file().await?;
+        let text = common::text("Привет из Rust!");
+        for p in [text, file] {
+            let start = Instant::now();
+            let reply = call(p.clone()).await?;
+            common::verify(&p, &reply, name).await?;
+            common::benchmark_report(name, "rust_to_lisp", round, &p, start.elapsed());
+        }
+    }
+    println!("[{name} BENCH] total {:?}", total.elapsed());
     Ok(())
 }
 #[tokio::test]
 #[ignore = "requires Lisp + RabbitMQ"]
-async fn rabbitmq_exchange() -> Result<()> { run_rabbit(false).await }
+async fn rabbitmq_exchange() -> Result<()> { run("rabbitmq", rabbitmq::exchange).await }
 
 #[tokio::test]
 #[ignore = "start Lisp rabbit-duplex after READY"]
@@ -32,8 +34,7 @@ async fn rabbitmq_duplex() -> Result<()> { run_rabbit(true).await }
 
 async fn run_rabbit(duplex: bool) -> Result<()> {
     let text = common::text("Привет из Rust!");
-    let path = common::env("DEMO_FILE", "../fixtures/rust.bin");
-    let file = common::file(Path::new(&path)).await?;
+    let file = benchmark_file().await?;
     let start = Instant::now();
     let requests = async {
         let sent = vec![text.clone(), file.clone()];
@@ -58,6 +59,7 @@ async fn websocket_exchange() -> Result<()> { run("websocket", websocket::exchan
 #[tokio::test]
 #[ignore = "requires Lisp clgrpc server"]
 async fn grpc_exchange() -> Result<()> { run("grpc", grpc::exchange).await }
+
 #[tokio::test]
 #[ignore = "requires Lisp reverse endpoint"]
 async fn websocket_reverse() -> Result<()> { websocket::reverse().await }
@@ -86,9 +88,9 @@ async fn grpc_reverse() -> Result<()> {
     let done = Arc::new(tokio::sync::Notify::new());
     let addr = common::env("RUST_GRPC_ADDR", "127.0.0.1:50052").parse()?;
     println!("[GRPC REVERSE] listening on {addr}; start Lisp grpc-reverse");
-    tokio::time::timeout(Duration::from_secs(180), tonic::transport::Server::builder()
-        .add_service(ExchangeServer::new(Counted { count: count.clone(), done: done.clone() }))
-        .serve_with_shutdown(addr, async move { done.notified().await; tokio::time::sleep(Duration::from_secs(2)).await; })).await??;
+    tokio::time::timeout(Duration::from_secs(1800), tonic::transport::Server::builder()
+        .add_service(ExchangeServer::new(Counted { count: count.clone(), done: done.clone() }).max_decoding_message_size(grpc::MAX_MESSAGE).max_encoding_message_size(grpc::MAX_MESSAGE))
+        .serve_with_shutdown(addr, async move { done.notified().await; })).await??;
     assert_eq!(count.load(Ordering::SeqCst), 2);
     Ok(())
 }

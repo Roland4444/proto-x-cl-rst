@@ -5,11 +5,10 @@ use exchange_demo::{common, proto::Packet};
 use futures_util::StreamExt;
 use prost::Message;
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
-///
+
 const NATS_URL: &str = "tls://romach.space:4222";
 const NATS_USER: &str = "exchange_demo";
 const NATS_PASSWORD: &str = "YOUR_NATS_PASSWORD";
-const TEST_FILE: &str = r"C:\Users\user\Documents\rust\protobuf_exchange\fixtures\videoplayback.mp4";
 const LISP: &str = "demo.js.lisp";
 const RUST: &str = "demo.js.rust";
 const LISP_STREAM: &str = "LISP_INBOX";
@@ -17,7 +16,7 @@ const RUST_STREAM: &str = "RUST_INBOX";
 const LISP_CONSUMER: &str = "lisp_worker";
 const RUST_CONSUMER: &str = "rust_worker";
 const CHUNK: usize = 4 * 1024 * 1024;
-const MAX_WIRE: usize = 500 * 1024 * 1024;
+const MAX_WIRE: usize = common::MAX + 1024 * 1024;
 const MAX_PARTS: usize = (MAX_WIRE + CHUNK - 1) / CHUNK;
 const MAX_STREAM_BYTES: i64 = 1024 * 1024 * 1024;
 const ACK_WAIT: Duration = Duration::from_secs(600);
@@ -25,8 +24,16 @@ const IO_TIMEOUT: Duration = Duration::from_secs(120);
 const TEST_TIMEOUT: Duration = Duration::from_secs(1800);
 const SPOOL: &str = "received/jetstream-spool";
 
+async fn benchmark_file() -> Result<Packet> {
+    let path = Path::new(common::BENCH_FILE);
+    let file = common::file(path).await?;
+    anyhow::ensure!(file.data.len() as u64 == tokio::fs::metadata(path).await?.len(), "input file size mismatch");
+    println!("[BENCH] FILE: {} | SIZE: {} bytes", path.display(), file.data.len());
+    Ok(file)
+}
+
 async fn connect() -> Result<js::Context> {
-  //  ensure!(NATS_PASSWORD != "YOUR_NATS_PASSWORD", "Set NATS_PASSWORD in this file");
+   // ensure!(NATS_PASSWORD != "YOUR_NATS_PASSWORD", "Set NATS_PASSWORD in this file");
     let c = async_nats::ConnectOptions::with_user_and_password(NATS_USER.into(), NATS_PASSWORD.into())
         .require_tls(true).request_timeout(Some(IO_TIMEOUT)).connect(NATS_URL).await?;
     let mut ctx = js::new(c);
@@ -55,7 +62,9 @@ async fn init(ctx: &js::Context) -> Result<()> {
 
 async fn publish(ctx: &js::Context, base: &str, packet: &Packet) -> Result<()> {
     let wire = packet.encode_to_vec();
-  //  ensure!(!wire.is_empty() && wire.len() <= MAX_WIRE && common::safe(&packet.id), "invalid packet");
+    ensure!(!wire.is_empty(), "empty packet");
+    ensure!(wire.len() <= MAX_WIRE, "packet too large: {} > {} bytes", wire.len(), MAX_WIRE);
+    ensure!(common::safe(&packet.id), "invalid packet ID: {}", packet.id);
     let transfer = uuid::Uuid::new_v4().simple().to_string();
     let total = wire.chunks(CHUNK).len();
     for (i, chunk) in wire.chunks(CHUNK).enumerate() {
@@ -73,7 +82,13 @@ async fn stage(subject: &str, data: &[u8]) -> Result<Option<Packet>> {
     ensure!(parts.len()==3 && parts[0].len()<=100 && !parts[0].is_empty() && parts[0].bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-'), "invalid transfer ID");
     let i: usize = parts[1].parse()?;
     let total: usize = parts[2].parse()?;
-    ensure!(total>0 && total<=MAX_PARTS && i<total && !data.is_empty() && data.len()<=CHUNK && (i+1==total || data.len()==CHUNK), "invalid chunk");
+    ensure!(total > 0 && total <= MAX_PARTS,
+        "invalid chunk count: subject={subject}, total={total}, max={MAX_PARTS}, max_wire={MAX_WIRE}");
+    ensure!(i < total, "invalid chunk index: subject={subject}, index={i}, total={total}");
+    ensure!(!data.is_empty() && data.len() <= CHUNK,
+        "invalid chunk size: subject={subject}, bytes={}, max={CHUNK}", data.len());
+    ensure!(i + 1 == total || data.len() == CHUNK,
+        "short non-final chunk: subject={subject}, bytes={}, expected={CHUNK}", data.len());
     let dir = PathBuf::from(SPOOL).join(parts[0]).join(total.to_string());
     tokio::fs::create_dir_all(&dir).await?;
     let path = dir.join(format!("{i}.part"));
@@ -135,13 +150,25 @@ async fn jetstream_init() -> Result<()> { init(&connect().await?).await }
 #[tokio::test]
 #[ignore = "requires configured JetStream; Lisp may start after publish"]
 async fn jetstream_exchange() -> Result<()> {
-    let ctx=connect().await?; init(&ctx).await?;
-    let reqs=[common::text("Привет из Rust JetStream!"),common::file(Path::new(TEST_FILE)).await?];
-    let start=Instant::now();
-    for p in &reqs { publish(&ctx,LISP,p).await?; }
-    println!("[JS] ALL REQUESTS STORED; Lisp can start now");
-    receive(&ctx,&reqs,false).await?;
-    println!("[JS] TOTAL {:?}",start.elapsed()); Ok(())
+    // Initialization is excluded from all measured round trips.
+    let ctx = connect().await?;
+    init(&ctx).await?;
+    drop(ctx);
+    println!("[JS] limits: file={} wire={} chunk={} max_parts={}", common::MAX, MAX_WIRE, CHUNK, MAX_PARTS);
+    let total = Instant::now();
+    for round in 1..=common::BENCH_ROUNDS {
+        let text = common::text("Привет из Rust!");
+        let file = benchmark_file().await?;
+        for p in [text, file] {
+            let start = Instant::now();
+            let ctx = connect().await?;
+            publish(&ctx, LISP, &p).await?;
+            receive(&ctx, std::slice::from_ref(&p), false).await?;
+            common::benchmark_report("jetstream", "rust_to_lisp", round, &p, start.elapsed());
+        }
+    }
+    println!("[JS BENCH] total {:?}", total.elapsed());
+    Ok(())
 }
 
 #[tokio::test]

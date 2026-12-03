@@ -1,6 +1,9 @@
 use crate::{common, proto::{Packet, exchange_client::ExchangeClient, exchange_server::{Exchange, ExchangeServer}}};
 use anyhow::Result;
 use tonic::{Request, Response, Status, transport::Server};
+
+pub const MAX_MESSAGE: usize = crate::common::MAX + 1024 * 1024;
+
 pub async fn exchange(p: Packet) -> Result<Packet> {
     let mut client = ExchangeClient::connect(common::env("GRPC_URL", "http://127.0.0.1:50051")).await?;
     let mut req = Request::new(p);

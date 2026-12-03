@@ -1,1 +1,25 @@
 $env:AMQP_URL = "amqps://exchange_demo:YOUR_PASSWORD@romach.space:5671/exchange_demo"
+
+
+
+
+
+
+
+PS C:\Users\user\Documents\rust\protobuf_exchange\rust> cargo test --release --test exchange rabbitmq_exchange -- --ignored --nocapture
+   Compiling exchange-demo v0.1.0 (C:\Users\user\Documents\rust\protobuf_exchange\rust)
+error[E0425]: cannot find value `MAX_MESSAGE` in module `grpc`                                                                                                                   
+  --> tests\exchange.rs:92:128
+   |
+92 | ...   .add_service(ExchangeServer::new(Counted { count: count.clone(), done: done.clone() }).max_decoding_message_size(grpc::MAX_MESSAGE).max_encoding_message_size(grpc:...
+   |                                                                                                                              ^^^^^^^^^^^ not found in `grpc`
+
+error[E0425]: cannot find value `MAX_MESSAGE` in module `grpc`                                                                                                                   
+  --> tests\exchange.rs:92:173
+   |
+92 | ...ng_message_size(grpc::MAX_MESSAGE).max_encoding_message_size(grpc::MAX_MESSAGE))
+   |                                                                       ^^^^^^^^^^^ not found in `grpc`
+
+For more information about this error, try `rustc --explain E0425`.                                                                                                              
+error: could not compile `exchange-demo` (test "exchange") due to 2 previous errors                                                                                              
+PS C:\Users\user\Documents\rust\protobuf_exchange\rust> 

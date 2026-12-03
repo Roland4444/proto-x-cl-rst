@@ -1,5 +1,5 @@
 use crate::{common, proto::Packet};
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use futures_util::StreamExt;
 use lapin::{options::*, types::FieldTable, BasicProperties, Channel, Connection, ConnectionProperties};
 use prost::Message;
@@ -8,14 +8,17 @@ use uuid::Uuid;
 
 const LISP_QUEUE: &str = "demo.lisp.inbox";
 const RUST_QUEUE: &str = "demo.rust.inbox";
-const RABBITMQ_TIMEOUT: Duration = Duration::from_secs(600);
+// Set actual credentials locally; percent-encode special characters in the URL password.
+const AMQP_URL: &str = "amqps://exchange_demo:YOUR_PASSWORD@romach.space:5671/exchange_demo";
+// Entire AMQP body <= 4 MiB, including the 12-byte chunk header.
+const CHUNK: usize = 4 * 1024 * 1024 - 12;
+const MAX_WIRE: usize = common::MAX + 1024 * 1024;
+const RABBITMQ_TIMEOUT: Duration = Duration::from_secs(1800);
 // Only one inbox dispatcher per Rust process, including legacy exchange() calls.
 static SESSION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn connect() -> Result<Connection> {
-    let url = std::env::var("AMQP_URL").context("Set AMQP_URL to amqps://user:password@example.space:5671/exchange_demo")?;
-    ensure!(url.starts_with("amqps://"), "AMQPS (TLS) is required");
-    Ok(Connection::connect(&url, ConnectionProperties::default()).await?)
+    Ok(Connection::connect(AMQP_URL, ConnectionProperties::default()).await?)
 }
 
 async fn declare_queues(ch: &Channel) -> Result<()> {
@@ -38,12 +41,55 @@ async fn publish(ch: &Channel, p: &Packet, request: bool) -> Result<()> {
     if request { props = props.with_reply_to(RUST_QUEUE.into()); }
     println!("[RABBIT] PUBLISH {} {} {} bytes", if request { "REQUEST" } else { "RESPONSE" }, p.id, p.data.len());
     let wire = p.encode_to_vec();
-    let confirmation = tokio::time::timeout(RABBITMQ_TIMEOUT, async {
-        ch.basic_publish("", LISP_QUEUE, BasicPublishOptions { mandatory: true, ..Default::default() }, &wire, props).await?.await
-    }).await.context("RabbitMQ publish/confirm timeout")??;
-    ensure!(matches!(confirmation, lapin::publisher_confirm::Confirmation::Ack(None)), "publish not confirmed: {:?}", confirmation);
+    let total = wire.chunks(CHUNK).len();
+    for (i, chunk) in wire.chunks(CHUNK).enumerate() {
+        let mut body = Vec::with_capacity(12 + chunk.len());
+        body.extend_from_slice(b"RCH1");
+        body.extend_from_slice(&(i as u32).to_be_bytes());
+        body.extend_from_slice(&(total as u32).to_be_bytes());
+        body.extend_from_slice(chunk);
+        let confirmation = tokio::time::timeout(RABBITMQ_TIMEOUT, async {
+            ch.basic_publish("", LISP_QUEUE, BasicPublishOptions { mandatory: true, ..Default::default() }, &body, props.clone()).await?.await
+        }).await.context("RabbitMQ publish/confirm timeout")??;
+        ensure!(matches!(confirmation, lapin::publisher_confirm::Confirmation::Ack(None)), "publish not confirmed: {:?}", confirmation);
+        println!("[RABBIT] STORED {} {}/{} ({} bytes)", p.id, i+1, total, chunk.len());
+    }
     println!("[RABBIT] CONFIRMED {}", p.id);
     Ok(())
+}
+
+// Save each chunk before ACK. Keep incomplete transfers on disk across restarts.
+async fn stage(id: &str, request: bool, body: &[u8]) -> Result<(std::path::PathBuf, Option<Vec<u8>>)> {
+    ensure!(common::safe(id), "invalid correlation ID");
+    ensure!(body.len() > 12 && body.len() <= CHUNK+12 && &body[..4] == b"RCH1", "invalid chunk header (old unchunked message?)");
+    let i = u32::from_be_bytes(body[4..8].try_into()?) as usize;
+    let total = u32::from_be_bytes(body[8..12].try_into()?) as usize;
+    ensure!(total > 0 && total <= (MAX_WIRE+CHUNK-1)/CHUNK && i < total, "invalid chunk index/count");
+    let data = &body[12..];
+    ensure!(i+1 == total || data.len() == CHUNK, "short non-final chunk");
+    let dir = Path::new("received").join("rabbitmq-spool").join(if request {"request"} else {"response"}).join(id).join(total.to_string());
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(format!("{i}.part"));
+    if path.exists() {
+        ensure!(tokio::fs::read(&path).await? == data, "conflicting chunk");
+    } else {
+        use tokio::io::AsyncWriteExt;
+        let tmp = dir.join(format!("{i}.tmp"));
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        f.write_all(data).await?;
+        f.sync_all().await?;
+        drop(f);
+        tokio::fs::rename(tmp, &path).await?;
+    }
+    println!("[RABBIT] RECEIVED {id} {}/{}", i+1, total);
+    if (0..total).any(|n| !dir.join(format!("{n}.part")).exists()) { return Ok((dir, None)); }
+    let mut wire = Vec::with_capacity(total * CHUNK);
+    for n in 0..total {
+        let part = tokio::fs::read(dir.join(format!("{n}.part"))).await?;
+        ensure!(wire.len()+part.len() <= MAX_WIRE, "packet too large");
+        wire.extend_from_slice(&part);
+    }
+    Ok((dir, Some(wire)))
 }
 
 // A late/duplicate response must not be mistaken for an incoming job or lost.
@@ -81,19 +127,14 @@ async fn session_inner(conn: &Connection, requests: Vec<Packet>, expected_incomi
         let d = tokio::time::timeout_at(deadline, consumer.next()).await
             .with_context(|| format!("RabbitMQ reply timeout: {} pending, {incoming}/{expected_incoming} incoming", pending.len()))?
             .context("reply consumer closed")??;
-        let p = match Packet::decode(d.data.as_slice()) {
-            Ok(p) => p,
-            Err(e) => { d.reject(BasicRejectOptions { requeue: false }).await?; return Err(e.into()); }
-        };
         let reply_to = d.properties.reply_to().as_ref().map(|s| s.as_str()).filter(|s| !s.is_empty());
         let request = reply_to.is_some();
-        if !common::safe(&p.id)
-            || d.properties.correlation_id().as_ref().map(|s| s.as_str()) != Some(p.id.as_str())
-            || request != p.status.is_empty()
-            || (request && reply_to != Some(LISP_QUEUE)) {
-            d.reject(BasicRejectOptions { requeue: false }).await?;
-            return Err(anyhow!("invalid AMQP envelope or correlation ID"));
-        }
+        let id = d.properties.correlation_id().as_ref().context("missing correlation ID")?.as_str();
+        ensure!(!request || reply_to == Some(LISP_QUEUE), "invalid reply queue");
+        let (dir, wire) = stage(id, request, &d.data).await?;
+        let Some(wire) = wire else { d.ack(BasicAckOptions::default()).await?; continue; };
+        let p = Packet::decode(wire.as_slice())?;
+        ensure!(p.id == id && request == p.status.is_empty(), "invalid packet envelope");
         if request {
             let id = p.id.clone();
             println!("[RABBIT] INCOMING REQUEST {id}");
@@ -110,14 +151,15 @@ async fn session_inner(conn: &Connection, requests: Vec<Packet>, expected_incomi
             // Save raw response before ACK so a process crash after ACK is recoverable manually.
             let dir = Path::new("received").join("rabbitmq-responses");
             tokio::fs::create_dir_all(&dir).await?;
-            tokio::fs::write(dir.join(format!("{}.protobuf", p.id)), &d.data).await?;
+            tokio::fs::write(dir.join(format!("{}.protobuf", p.id)), &wire).await?;
             d.ack(BasicAckOptions::default()).await?;
             pending.remove(&p.id);
             replies[i] = Some(p);
         } else {
-            archive_response(&p.id, &d.data).await?;
+            archive_response(&p.id, &wire).await?;
             d.ack(BasicAckOptions::default()).await?;
         }
+        if let Err(e) = tokio::fs::remove_dir_all(&dir).await { eprintln!("[RABBIT] spool cleanup: {e}"); }
     }
     replies.into_iter().map(|p| p.context("missing reply")).collect()
 }
